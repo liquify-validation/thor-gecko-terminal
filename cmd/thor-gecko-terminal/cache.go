@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -134,27 +135,38 @@ func CachedMidgardPools() []MidgardPool {
 // Init
 ////////////////////////////////////////////////////////////////////////////////////////
 
-func startCache(url string, response any, mu *sync.Mutex, interval time.Duration) {
-	l := log.With().Str("url", url).Logger()
-
-	update := func() error {
-		l.Info().Msg("updating cache")
-		res, err := http.Get(url)
-		if err != nil {
-			return err
-		}
-		defer res.Body.Close()
-		if res.StatusCode != 200 {
-			return err
-		}
-		if err := json.NewDecoder(res.Body).Decode(response); err != nil {
-			return err
-		}
-		return nil
+// fetchInto GETs url and decodes the JSON body into a fresh value of the same
+// type as *response. The fresh value is swapped into *response (under lock)
+// only when the request and decode both succeed, so a failed or partial
+// refresh never clobbers previously cached data.
+func fetchInto(url string, response any, lock, unlock func()) error {
+	res, err := http.Get(url)
+	if err != nil {
+		return err
 	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status %d", res.StatusCode)
+	}
+
+	dst := reflect.ValueOf(response).Elem()
+	tmp := reflect.New(dst.Type())
+	if err := json.NewDecoder(res.Body).Decode(tmp.Interface()); err != nil {
+		return fmt.Errorf("decode: %w", err)
+	}
+
+	lock()
+	dst.Set(tmp.Elem())
+	unlock()
+	return nil
+}
+
+func runCache(url string, interval time.Duration, update func() error) {
+	l := log.With().Str("url", url).Logger()
 
 	// attempt until success
 	for {
+		l.Info().Msg("updating cache")
 		if err := update(); err != nil {
 			l.Error().Err(err).Msg("failed to update cache")
 			time.Sleep(time.Second)
@@ -167,56 +179,24 @@ func startCache(url string, response any, mu *sync.Mutex, interval time.Duration
 	go func() {
 		ticker := time.NewTicker(interval)
 		for range ticker.C {
-			err := update()
-			if err != nil {
+			l.Info().Msg("updating cache")
+			if err := update(); err != nil {
 				l.Error().Err(err).Msg("failed to update cache")
 			}
 		}
 	}()
 }
 
+func startCache(url string, response any, mu *sync.Mutex, interval time.Duration) {
+	runCache(url, interval, func() error {
+		return fetchInto(url, response, mu.Lock, mu.Unlock)
+	})
+}
+
 func startCacheRW(url string, response any, mu *sync.RWMutex, interval time.Duration) {
-	l := log.With().Str("url", url).Logger()
-
-	update := func() error {
-		l.Info().Msg("updating cache")
-		res, err := http.Get(url)
-		if err != nil {
-			return err
-		}
-		defer res.Body.Close()
-		if res.StatusCode != 200 {
-			return err
-		}
-
-		mu.Lock()
-		defer mu.Unlock()
-		if err := json.NewDecoder(res.Body).Decode(response); err != nil {
-			return err
-		}
-		return nil
-	}
-
-	// attempt until success
-	for {
-		if err := update(); err != nil {
-			l.Error().Err(err).Msg("failed to update cache")
-			time.Sleep(time.Second)
-			continue
-		}
-		break
-	}
-
-	// start ticker
-	go func() {
-		ticker := time.NewTicker(interval)
-		for range ticker.C {
-			err := update()
-			if err != nil {
-				l.Error().Err(err).Msg("failed to update cache")
-			}
-		}
-	}()
+	runCache(url, interval, func() error {
+		return fetchInto(url, response, mu.Lock, mu.Unlock)
+	})
 }
 
 func InitCache(thornodeAPI, midgardAPI string) {
